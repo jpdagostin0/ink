@@ -13,7 +13,7 @@ use gpui_kit::{
     *,
 };
 
-use crate::app::Ink;
+use crate::{app::Ink, model::Command};
 
 const APP_ID: &str = "dev.jbisfun.ink";
 
@@ -51,12 +51,20 @@ fn main() {
                 window_min_size: Some(size(px(340.), px(480.))),
                 ..Default::default()
             };
+            let shutdown = commands.clone();
             if let Err(error) = gpui_kit::open_window(options, cx, move |_, cx| {
                 cx.new(|cx| Ink::new(commands, receiver, cx))
             }) {
                 tracing::error!("could not open window: {error:#}");
                 cx.quit();
             }
-            cx.on_window_closed(|cx, _| cx.quit()).detach();
+            cx.on_window_closed(move |cx, _| {
+                let (done, finished) = std::sync::mpsc::channel();
+                if shutdown.send(Command::Shutdown(done)).is_ok() {
+                    let _ = finished.recv_timeout(std::time::Duration::from_secs(2));
+                }
+                cx.quit();
+            })
+            .detach();
         });
 }

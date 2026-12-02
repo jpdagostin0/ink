@@ -60,5 +60,10 @@ pub enum Command {
     Connect(Address),
     Disconnect(Address),
     Forget(Address),
-    Perform { uid: u32, action: Action },
+    Perform {
+        uid: u32,
+        action: Action,
+    },
+    /// Restore the adapter's name and visibility, then acknowledge.
+    Shutdown(std::sync::mpsc::Sender<()>),
 }

@@ -7,7 +7,7 @@ use anyhow::{Context as _, Result, anyhow};
 use bluer::{
     Adapter, AdapterEvent, Address, Device,
     adv::{Advertisement, Type},
-    agent::{Agent, ReqResult},
+    agent::{Agent, ReqError, ReqResult},
     gatt::remote::Characteristic,
 };
 use futures::{FutureExt as _, StreamExt as _, channel::mpsc::UnboundedSender, future::BoxFuture};
@@ -60,6 +60,20 @@ async fn run(events: Events, mut commands: mpsc::UnboundedReceiver<Command>) -> 
         .context("Could not power on Bluetooth")?;
     adapter.set_pairable(true).await?;
     adapter.set_pairable_timeout(0).await?;
+    // iOS lists accessories in Settings → Bluetooth from classic inquiry, so
+    // the adapter itself has to be discoverable under our name. Pairing there
+    // derives the LE keys ANCS needs.
+    let restore = (
+        adapter.alias().await?,
+        adapter.is_discoverable().await?,
+        adapter.discoverable_timeout().await?,
+    );
+    adapter.set_alias(ADVERTISED_NAME.into()).await?;
+    adapter.set_discoverable_timeout(0).await?;
+    adapter
+        .set_discoverable(true)
+        .await
+        .context("Could not make Bluetooth discoverable")?;
 
     let _agent = session.register_agent(agent(events.clone())).await?;
     let _advertisement = adapter
@@ -97,7 +111,18 @@ async fn run(events: Events, mut commands: mpsc::UnboundedReceiver<Command>) -> 
                 None => return Err(anyhow!("BlueZ went away")),
             },
             command = commands.recv() => {
-                let Some(command) = command else { return Ok(()) };
+                let command = match command {
+                    Some(Command::Shutdown(done)) => {
+                        let (alias, discoverable, timeout) = restore;
+                        let _ = adapter.set_discoverable(discoverable).await;
+                        let _ = adapter.set_discoverable_timeout(timeout).await;
+                        let _ = adapter.set_alias(alias).await;
+                        let _ = done.send(());
+                        return Ok(());
+                    }
+                    Some(command) => command,
+                    None => return Ok(()),
+                };
                 if let Err(error) = handle(&adapter, &control_point, command).await {
                     events.unbounded_send(Event::Notice(format!("{error:#}")))?;
                 }
@@ -115,6 +140,7 @@ async fn handle(adapter: &Adapter, control_point: &ControlPoint, command: Comman
             .context("Your iPhone did not answer. Open Bluetooth settings on it and tap “ink”."),
         Command::Disconnect(address) => Ok(adapter.device(address)?.disconnect().await?),
         Command::Forget(address) => Ok(adapter.remove_device(address).await?),
+        Command::Shutdown(_) => unreachable!("handled by the worker loop"),
         Command::Perform { uid, action } => {
             let characteristic = control_point.lock().await.clone();
             let characteristic = characteristic.context("No iPhone is connected")?;
@@ -127,6 +153,7 @@ async fn handle(adapter: &Adapter, control_point: &ControlPoint, command: Comman
 }
 
 /// Accepts pairing requests and surfaces the passkey so the user can compare it.
+/// Service authorization is refused so the phone can't route audio to us.
 fn agent(events: Events) -> Agent {
     fn accept(events: &Events, passkey: u32) -> BoxFuture<'static, ReqResult<()>> {
         let _ = events.unbounded_send(Event::Passkey(Some(passkey)));
@@ -138,8 +165,8 @@ fn agent(events: Events) -> Agent {
         request_default: true,
         request_confirmation: Some(Box::new(move |request| accept(&confirm, request.passkey))),
         display_passkey: Some(Box::new(move |request| accept(&display, request.passkey))),
-        request_authorization: Some(Box::new(|_| async { Ok(()) }.boxed())),
-        authorize_service: Some(Box::new(|_| async { Ok(()) }.boxed())),
+        request_authorization: Some(Box::new(|_| async { Err(ReqError::Rejected) }.boxed())),
+        authorize_service: Some(Box::new(|_| async { Err(ReqError::Rejected) }.boxed())),
         ..Default::default()
     }
 }

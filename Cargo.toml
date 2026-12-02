@@ -2,6 +2,8 @@
 name = "ink"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
+description = "Stream iPhone notifications to Linux over ANCS"
 
 [dependencies]
 anyhow = "1.0.105"
